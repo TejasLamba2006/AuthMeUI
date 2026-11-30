@@ -7,6 +7,7 @@ import com.github.TejasLamba2006.AuthMeUI.authentication.AuthenticationBridge.Re
 import com.github.TejasLamba2006.AuthMeUI.authentication.AuthenticationBridge.RegistrationSecondArgMode;
 import com.github.TejasLamba2006.AuthMeUI.authentication.Captcha;
 import com.github.TejasLamba2006.AuthMeUI.authentication.IpGuard;
+import com.github.TejasLamba2006.AuthMeUI.authentication.PasswordCheckGate;
 import com.github.TejasLamba2006.AuthMeUI.configuration.SettingsManager;
 import com.github.TejasLamba2006.AuthMeUI.dialogs.CaptchaDialogBuilder;
 import com.github.TejasLamba2006.AuthMeUI.dialogs.DialogIdentifiers;
@@ -24,6 +25,7 @@ import io.papermc.paper.connection.PlayerConfigurationConnection;
 import io.papermc.paper.connection.PlayerGameConnection;
 import io.papermc.paper.dialog.DialogResponseView;
 import io.papermc.paper.event.player.PlayerCustomClickEvent;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.nbt.CompoundBinaryTag;
@@ -43,6 +45,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
 
 public class DialogInteractionListener implements Listener {
 
@@ -79,6 +82,11 @@ public class DialogInteractionListener implements Listener {
     // of AuthMeBia's AuthInput PIN_SESSIONS/SLIDER_SESSIONS maps).
     private final Map<UUID, StringBuilder> pinSessions = new ConcurrentHashMap<>();
     private final Map<UUID, int[]> sliderSessions = new ConcurrentHashMap<>();
+
+    // Password checks run off the server thread (the hash is slow by design);
+    // this allows one running check per player so repeated submissions cannot
+    // queue up hash computations.
+    private final PasswordCheckGate passwordChecks = new PasswordCheckGate();
 
     // ponytail: K+L — the recover-mode state (why this player is seeing the
     // recover/password-set dialog) lives on DialogManager, which owns the
@@ -847,8 +855,45 @@ public class DialogInteractionListener implements Listener {
         boolean needsTotp = settings.isTotp2faEnabled()
                 && authBridge.hasTotpEnabled(playerName);
 
+        // The password check computes a slow hash (bcrypt) and may read the
+        // database. Run it off the server thread, then finish on the server
+        // thread. The address is captured now because the config-phase IP map
+        // is cleared as soon as the connection closes.
+        if (!passwordChecks.tryBegin(uniqueId)) {
+            // A check for this player is still running; its result decides.
+            return;
+        }
+        Map<UUID, String> ips = getConfigPhaseIps();
+        String ip = ips != null ? ips.get(uniqueId) : null;
+        plugin.getServer().getAsyncScheduler().runNow(plugin, asyncTask -> {
+            AuthResult result = checkPasswordOffThread(playerName, code);
+            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
+                passwordChecks.end(uniqueId);
+                finishLoginCheckConfigPhase(connection, uniqueId, playerName, audience, needsTotp, result, ip);
+            });
+        });
+    }
+
+    private void finishLoginCheckConfigPhase(
+            PlayerConfigurationConnection connection,
+            UUID uniqueId,
+            String playerName,
+            Audience audience,
+            boolean needsTotp,
+            AuthResult result,
+            String ip) {
+        if (!connection.isConnected()) {
+            // The player left while the hash was being computed. A wrong
+            // password still counts against the address, otherwise
+            // disconnecting right after submitting would bypass IpGuard.
+            if (isRejectedPassword(needsTotp, result)) {
+                recordIpFailureForAddress(ip);
+            }
+            return;
+        }
+
         if (needsTotp) {
-            if (!authBridge.validateCredentials(playerName, code)) {
+            if (result != AuthResult.SUCCESS) {
                 recordIpFailure(uniqueId);
                 recordPlayerLoginFailure(uniqueId);
                 if (needsCaptcha(uniqueId)) {
@@ -865,8 +910,6 @@ public class DialogInteractionListener implements Listener {
             audience.showDialog(dialogManager.createTotpDialogForAudience(null));
             return;
         }
-
-        AuthResult result = authBridge.attemptLoginByName(playerName, code);
 
         switch (result) {
             case SUCCESS -> {
@@ -961,8 +1004,66 @@ public class DialogInteractionListener implements Listener {
         boolean needsTotp = settings.isTotp2faEnabled()
                 && authBridge.hasTotpEnabled(player.getName());
 
+        // The password check computes a slow hash (bcrypt) and may read the
+        // database. On the server thread it stalls the whole server for the
+        // duration of every login, so run it off-thread and finish on the
+        // player's own thread.
+        UUID uniqueId = player.getUniqueId();
+        if (!passwordChecks.tryBegin(uniqueId)) {
+            // A check for this player is still running; its result decides.
+            return;
+        }
+        String playerName = player.getName();
+        String ip = IpGuard.extractIp(player.getAddress());
+        plugin.getServer().getAsyncScheduler().runNow(plugin, asyncTask -> {
+            AuthResult result = checkPasswordOffThread(playerName, code);
+            // The player left while the hash was being computed. A wrong
+            // password still counts against the address, otherwise
+            // disconnecting right after submitting would bypass IpGuard.
+            Runnable playerLeft = () -> {
+                passwordChecks.end(uniqueId);
+                if (isRejectedPassword(needsTotp, result)) {
+                    plugin.getServer().getGlobalRegionScheduler().execute(plugin,
+                            () -> recordIpFailureForAddress(ip));
+                }
+            };
+            ScheduledTask scheduled = player.getScheduler().run(plugin, scheduledTask -> {
+                passwordChecks.end(uniqueId);
+                finishLoginCheck(player, needsTotp, result);
+            }, playerLeft);
+            if (scheduled == null) {
+                playerLeft.run();
+            }
+        });
+    }
+
+    /**
+     * Validates a password without logging anyone in. Safe to call off the
+     * server thread; never throws, so the caller always gets to release the
+     * player's {@link PasswordCheckGate} slot.
+     */
+    private AuthResult checkPasswordOffThread(String playerName, String code) {
+        try {
+            return authBridge.attemptLoginByName(playerName, code);
+        } catch (RuntimeException ex) {
+            plugin.getLogger().log(Level.WARNING,
+                    "Password check failed for " + playerName, ex);
+            return AuthResult.ERROR;
+        }
+    }
+
+    /**
+     * Whether a finished check counts as a failed attempt. With 2FA pending,
+     * anything but a correct password counts (as the previous boolean check
+     * did); otherwise only an explicit wrong password does.
+     */
+    private static boolean isRejectedPassword(boolean needsTotp, AuthResult result) {
+        return needsTotp ? result != AuthResult.SUCCESS : result == AuthResult.INVALID_PASSWORD;
+    }
+
+    private void finishLoginCheck(Player player, boolean needsTotp, AuthResult result) {
         if (needsTotp) {
-            if (!authBridge.validateCredentials(player.getName(), code)) {
+            if (result != AuthResult.SUCCESS) {
                 recordIpFailure(player);
                 recordPlayerLoginFailure(player.getUniqueId());
                 if (needsCaptcha(player.getUniqueId())) {
@@ -982,10 +1083,9 @@ public class DialogInteractionListener implements Listener {
             return;
         }
 
-        AuthResult result = authBridge.attemptLogin(player, code);
-
         switch (result) {
             case SUCCESS -> {
+                authBridge.forceLogin(player);
                 clearIpFailures(player);
                 clearPlayerLoginFailures(player.getUniqueId());
             }
@@ -1890,6 +1990,16 @@ public class DialogInteractionListener implements Listener {
     }
 
     /**
+     * Record a failed login attempt for an address captured earlier, for a
+     * player who is no longer connected. Call on the server thread.
+     */
+    private void recordIpFailureForAddress(String ip) {
+        if (settings.isIpGuardEnabled() && ip != null) {
+            ipGuard.recordFailure(ip);
+        }
+    }
+
+    /**
      * Clear failure tracking for a player's IP (on successful login).
      */
     private void clearIpFailures(Player player) {
@@ -1946,6 +2056,7 @@ public class DialogInteractionListener implements Listener {
         forgotSessions.remove(uniqueId);
         playerTotpTries.remove(uniqueId);
         playerLoginFailures.remove(uniqueId);
+        passwordChecks.end(uniqueId);
         dialogManager.clearRecoverMode(uniqueId);
     }
 }
